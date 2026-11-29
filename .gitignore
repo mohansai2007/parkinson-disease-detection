@@ -44,3 +44,12 @@ env/
 .idea/
 .vscode/
 *.swp
+
+
+# NeuroHelix temporary training files
+runs/
+app_backup*.py
+evaluate_*.py
+prepare_yolo_dataset.py
+train_yolo.py
+yolo11n-cls.pt

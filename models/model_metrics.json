@@ -35,6 +35,15 @@
             "specificity": 0.8,
             "auc": 0.91,
             "opt_threshold": 0.8368014097213745
+        },
+        "YOLO11n": {
+            "accuracy": 0.6333333333,
+            "precision": 0.625,
+            "recall": 0.6666666667,
+            "f1": 0.6451612903,
+            "specificity": 0.6,
+            "auc": 0.6311,
+            "opt_threshold": 0.5
         }
     }
 }

@@ -7,9 +7,8 @@ import streamlit as st
 import numpy as np
 from PIL import Image
 import io
-import os
 import json
-from datetime import datetime
+import os
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -366,44 +365,34 @@ st.markdown(BG_CSS, unsafe_allow_html=True)
 st.markdown(BG_HTML, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────────────────────
-# MODEL LOADING — trained models + genuine evaluation metrics
+# MODEL LOADING
 # ─────────────────────────────────────────────────────────────
 IMG_SIZE = (224, 224)
-MODEL_NAMES = ["Scratch CNN", "VGG16", "ResNet50"]
+
+MODEL_NAMES = ["Scratch CNN", "VGG16", "ResNet50", "YOLO11n"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 MODEL_PATHS = {
     "Scratch CNN": os.path.join(BASE_DIR, "models", "scratch_cnn.keras"),
     "VGG16": os.path.join(BASE_DIR, "models", "vgg16_pd.keras"),
     "ResNet50": os.path.join(BASE_DIR, "models", "resnet50_pd.keras"),
-}
-METRICS_PATH = os.path.join(BASE_DIR, "models", "model_metrics.json")
-METRIC_KEYS = {
-    "Scratch CNN": "Scratch_CNN",
-    "VGG16": "VGG16",
-    "ResNet50": "ResNet50",
+    "YOLO11n": os.path.join(BASE_DIR, "models", "yolo_parkinson.pt"),
 }
 
+METRICS_PATH = os.path.join(BASE_DIR, "models", "model_metrics.json")
 
 @st.cache_data(show_spinner=False)
 def load_metrics():
-    """Read the actual held-out test-set metrics exported from Colab."""
-    if not os.path.exists(METRICS_PATH):
-        return {}
     try:
         with open(METRICS_PATH, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        return payload.get("models", payload)
-    except (OSError, json.JSONDecodeError, TypeError):
+            return json.load(f).get("models", {})
+    except (OSError, json.JSONDecodeError):
         return {}
-
 
 @st.cache_resource(show_spinner=False)
 def load_models():
-    """Load each trained model independently; never substitute a demo model."""
     import tensorflow as tf
 
-    # This custom layer is embedded in the exported VGG16 and ResNet50 models.
-    # It converts RGB to BGR and subtracts ImageNet channel means.
     class ImageNetCaffePreprocess(tf.keras.layers.Layer):
         def call(self, inputs):
             bgr = tf.reverse(inputs, axis=[-1])
@@ -417,58 +406,96 @@ def load_models():
     loaded = {}
     errors = {}
 
-    for name, path in MODEL_PATHS.items():
-        if not os.path.isfile(path):
-            errors[name] = f"Model file not found: {os.path.relpath(path, BASE_DIR)}"
-            continue
+    for name in ["Scratch CNN", "VGG16", "ResNet50"]:
+        model_path = MODEL_PATHS[name]
         try:
+            if not os.path.isfile(model_path):
+                raise FileNotFoundError(model_path)
             loaded[name] = tf.keras.models.load_model(
-                path, custom_objects=custom_objects, compile=False
+                model_path, custom_objects=custom_objects, compile=False
             )
         except Exception as exc:
             errors[name] = f"{type(exc).__name__}: {exc}"
 
+    try:
+        from ultralytics import YOLO
+        yolo_path = MODEL_PATHS["YOLO11n"]
+        if not os.path.isfile(yolo_path):
+            raise FileNotFoundError(yolo_path)
+        loaded["YOLO11n"] = YOLO(yolo_path)
+    except Exception as exc:
+        errors["YOLO11n"] = f"{type(exc).__name__}: {exc}"
+
     return loaded, errors
 
-
-def predict_image(img_pil, model, threshold=0.5):
-    """Predict from raw RGB pixels; preprocessing is already inside each model."""
+def predict_image(img_pil, model, threshold=0.50, model_name=None):
     img = img_pil.convert("RGB").resize(IMG_SIZE)
-    arr = np.asarray(img, dtype=np.float32)  # keep pixel range 0–255
-    arr = np.expand_dims(arr, axis=0)
-    prediction = np.asarray(model.predict(arr, verbose=0)).reshape(-1)
-    if prediction.size == 0:
-        raise ValueError("The model returned an empty prediction.")
-    prob = float(prediction[0])
+
+    if model_name == "YOLO11n":
+        result = model.predict(source=img, imgsz=224, verbose=False)[0]
+        if result.probs is None:
+            raise ValueError("YOLO returned no classification probabilities.")
+
+        probabilities = result.probs.data.detach().cpu().numpy()
+        names = result.names
+        pd_index = next(
+            (int(i) for i, name in names.items()
+             if str(name).lower() == "parkinson"),
+            None
+        )
+        if pd_index is None:
+            raise ValueError("Parkinson class not found in YOLO model.")
+        prob = float(probabilities[pd_index])
+    else:
+        arr = np.asarray(img, dtype=np.float32)[None, ...]
+        prediction = np.asarray(model.predict(arr, verbose=0)).reshape(-1)
+        if prediction.size == 0:
+            raise ValueError("The model returned an empty prediction.")
+        prob = float(prediction[0])
+
     if not np.isfinite(prob):
         raise ValueError("The model returned an invalid probability.")
+
     prob = float(np.clip(prob, 0.0, 1.0))
     label = "Parkinson's Detected" if prob >= threshold else "Healthy"
     return prob, label
 
+metrics_payload = load_metrics()
+MODEL_METRICS = {}
 
-def get_model_metrics(metrics_payload, display_name):
-    """Return the metric dictionary for a display name, if available."""
-    source_key = METRIC_KEYS[display_name]
-    metrics = metrics_payload.get(source_key, {})
-    if not isinstance(metrics, dict):
-        return {}
-    return metrics
+for display_name, key in {
+    "Scratch CNN": "Scratch_CNN",
+    "VGG16": "VGG16",
+    "ResNet50": "ResNet50",
+    "YOLO11n": "YOLO11n",
+}.items():
+    values = metrics_payload.get(key, {})
+    MODEL_METRICS[display_name] = {
+        "acc": values.get("accuracy", 0.0),
+        "prec": values.get("precision", 0.0),
+        "rec": values.get("recall", 0.0),
+        "f1": values.get("f1", 0.0),
+    }
 
-
-def metric_value(metrics, key):
-    """Format a metric as a percentage; show unavailable values honestly."""
-    value = metrics.get(key)
+with st.spinner("🔬 Initialising neural models…"):
     try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return "N/A"
-    if not np.isfinite(value):
-        return "N/A"
-    return f"{value:.1%}"
+        models, model_errors = load_models()
+        load_ok = True
+    except Exception as exc:
+        models, model_errors = {}, {"General": str(exc)}
+        load_ok = False
 
+available_models = [name for name in MODEL_NAMES if name in models]
+demo_mode = not bool(available_models)
 
-# ─────────────────────────────────────────────────────────────
+if model_errors:
+    with st.expander("Model loading details"):
+        for name, error in model_errors.items():
+            st.warning(f"{name}: {error}")
+
+if demo_mode:
+    st.error("No trained models could be loaded. Check the model files and dependencies.")
+
 # HEADER
 # ─────────────────────────────────────────────────────────────
 st.markdown("""
@@ -479,287 +506,276 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────────────────────
-# LOAD MODELS + METRICS
-# ─────────────────────────────────────────────────────────────
-with st.spinner("🔬 Initialising neural models…"):
-    try:
-        models, model_errors = load_models()
-        metrics_payload = load_metrics()
-        load_ok = True
-    except Exception as exc:
-        models, model_errors, metrics_payload = {}, {"Application": str(exc)}, {}
-        load_ok = False
-
-available_models = [name for name in MODEL_NAMES if name in models]
-if model_errors:
-    with st.expander("Model loading details", expanded=not available_models):
-        for model_name, error in model_errors.items():
-            st.warning(f"**{model_name}:** {error}")
-
+# Models were already loaded above. Do not load them a second time.
 if not available_models:
-    st.error(
-        "No trained models could be loaded. Check that the three .keras files "
-        "are present in the repository's models/ folder and that requirements.txt "
-        "contains a compatible TensorFlow version."
-    )
+    st.error("No trained models could be loaded. Check the model files and dependencies.")
+    st.stop()
 
-if not metrics_payload:
-    st.warning(
-        "The evaluation metrics file (models/model_metrics.json) could not be read. "
-        "Predictions may still run, but benchmark metrics will show as unavailable."
-    )
-
-if "history" not in st.session_state:
-    st.session_state.history = []
-
-# ─────────────────────────────────────────────────────────────
 # TABS
 # ─────────────────────────────────────────────────────────────
 tab1, tab2 = st.tabs(["🧬 Synaptic Screening", "📊 Cohort Benchmark"])
 
 # ═════════════════════════════════════════════════════════════
-# TAB 1 — MULTI-IMAGE SCREENING + SESSION HISTORY
+# TAB 1 — LIVE SCREENING
 # ═════════════════════════════════════════════════════════════
 with tab1:
     col_upload, col_results = st.columns([1, 1.4], gap="large")
 
     with col_upload:
-        st.markdown('<p class="sec-title">🖼️ Upload Drawings</p>', unsafe_allow_html=True)
+        st.markdown('<p class="sec-title">🖼️ Upload Drawings</p>',
+                    unsafe_allow_html=True)
+
         uploaded_files = st.file_uploader(
-            "Upload one or more spiral or wave drawings (PNG / JPG)",
+            "Upload up to 3 spiral or wave drawings (PNG / JPG)",
             type=["png", "jpg", "jpeg"],
             accept_multiple_files=True,
             label_visibility="collapsed",
         )
 
-        st.markdown('<p class="sec-title">⚙️ Settings</p>', unsafe_allow_html=True)
-        if available_models:
-            sel_model = st.selectbox("Active Model", available_models, index=0)
-            selected_metrics = get_model_metrics(metrics_payload, sel_model)
-            recommended_threshold = float(selected_metrics.get("opt_threshold", 0.5))
-            recommended_threshold = float(np.clip(recommended_threshold, 0.1, 0.9))
-            threshold = st.slider(
-                "Classification Threshold",
-                0.1, 0.9, recommended_threshold, 0.01,
-                key=f"threshold_{sel_model}",
-                help="The default is the model's optimal threshold from Colab evaluation. "
-                     "You can adjust it for experimentation.",
-            )
-        else:
-            sel_model = None
-            threshold = 0.5
-            st.info("Model settings are unavailable until a trained model loads.")
-
-        analyse_btn = st.button(
-            "🔬 Analyse Uploaded Drawings",
-            use_container_width=True,
-            disabled=not uploaded_files or not available_models,
-        )
+        if len(uploaded_files) > 3:
+            st.warning("Maximum 3 images allowed. Only the first 3 will be analysed.")
+            uploaded_files = uploaded_files[:3]
 
         if uploaded_files:
-            st.caption(f"{len(uploaded_files)} image(s) selected.")
-            for file in uploaded_files:
-                try:
-                    preview = Image.open(io.BytesIO(file.getvalue())).convert("RGB")
-                    st.image(preview, caption=file.name, use_container_width=True)
-                except Exception:
-                    st.warning(f"Could not preview {file.name}.")
+            st.caption(f"{len(uploaded_files)} image(s) selected")
+            preview_columns = st.columns(min(len(uploaded_files), 3))
 
-        if analyse_btn and uploaded_files and sel_model:
-            completed = 0
-            with st.spinner("Synaptic analysis in progress…"):
-                for file in uploaded_files:
-                    try:
-                        image_bytes = file.getvalue()
-                        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-                        probability, prediction_label = predict_image(
-                            image, models[sel_model], threshold
-                        )
-                        st.session_state.history.append({
-                            "filename": file.name,
-                            "image_bytes": image_bytes,
-                            "model": sel_model,
-                            "prob": probability,
-                            "label": prediction_label,
-                            "pred": 1 if prediction_label.startswith("Parkinson") else 0,
-                            "threshold": threshold,
-                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        })
-                        completed += 1
-                    except Exception as exc:
-                        st.error(f"Could not analyse {file.name}: {exc}")
-            if completed:
-                st.success(f"Analysis completed for {completed} image(s).")
+            for i, file in enumerate(uploaded_files):
+                with preview_columns[i % len(preview_columns)]:
+                    preview = Image.open(file).convert("RGB")
+                    st.image(preview, caption=file.name, use_container_width=True)
+
+        st.markdown('<p class="sec-title">⚙️ Settings</p>',
+                    unsafe_allow_html=True)
+
+        default_model_index = (
+            available_models.index("ResNet50")
+            if "ResNet50" in available_models else 0
+        )
+
+        sel_model = st.selectbox(
+            "Active Model",
+            available_models,
+            index=default_model_index
+        )
+
+        threshold = st.slider(
+            "Classification Threshold", 0.1, 0.9, 0.50, 0.01,
+            help="Probability ≥ threshold → Parkinson's Detected"
+        )
+
+        run_btn = st.button(
+            "🔬 Analyse Drawings",
+            use_container_width=True
+        )
 
     with col_results:
-        st.markdown('<p class="sec-title">📡 Latest Diagnosis</p>', unsafe_allow_html=True)
+        st.markdown('<p class="sec-title">📡 Live Analysis Results</p>',
+                    unsafe_allow_html=True)
 
-        if st.session_state.history:
-            latest = st.session_state.history[-1]
-            st.image(
-                Image.open(io.BytesIO(latest["image_bytes"])).convert("RGB"),
-                caption=f"Latest image: {latest['filename']}",
-                use_container_width=True,
-            )
-            is_pd = latest["pred"] == 1
-            pd_prob = latest["prob"]
-            healthy_prob = 1.0 - pd_prob
-            label = latest["label"]
+        if uploaded_files and run_btn:
+            results = []
 
-            if is_pd:
+            for file in uploaded_files:
+                try:
+                    img_pil = Image.open(file).convert("RGB")
+
+                    with st.spinner(f"Analysing {file.name}..."):
+                        prob, label = predict_image(
+                            img_pil, models[sel_model], threshold, sel_model
+                        )
+
+                    results.append({
+                        "name": file.name,
+                        "prob": prob,
+                        "label": label,
+                        "image": img_pil,
+                    })
+
+                    if "history" not in st.session_state:
+                        st.session_state.history = []
+
+                    st.session_state.history.append({
+                        "prob": prob,
+                        "pred": 1 if label.startswith("Parkinson") else 0
+                    })
+
+                except Exception as exc:
+                    st.error(f"Could not analyse {file.name}: {exc}")
+
+            for result in results:
+                prob = result["prob"]
+                label = result["label"]
+                is_pd = label.startswith("Parkinson")
+                heal_prob = 1.0 - prob
+
+                st.markdown(f"**📄 {result['name']}**")
+
+                if is_pd:
+                    st.markdown(
+                        f'<div class="result-pd">⚠️ {label}<br>'
+                        f'<span style="font-size:0.85rem;font-weight:400;">'
+                        f'PD probability: {prob:.1%}</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        f'<div class="result-healthy">✅ {label}<br>'
+                        f'<span style="font-size:0.85rem;font-weight:400;">'
+                        f'Healthy probability: {heal_prob:.1%}</span></div>',
+                        unsafe_allow_html=True,
+                    )
+
                 st.markdown(
-                    f'<div class="result-pd">⚠️ {label}<br>'
-                    f'<span style="font-size:0.85rem;font-weight:400;">'
-                    f'PD probability: {pd_prob:.1%}</span></div>',
+                    f"""<div class="prob-bar-wrap">
+                      <div class="prob-label">Parkinson's probability — {prob:.1%}</div>
+                      <div class="prob-bar-bg">
+                        <div class="prob-bar-fill" style="width:{int(prob * 100)}%"></div>
+                      </div>
+                    </div>""",
                     unsafe_allow_html=True,
                 )
-            else:
-                st.markdown(
-                    f'<div class="result-healthy">✅ {label}<br>'
-                    f'<span style="font-size:0.85rem;font-weight:400;">'
-                    f'Healthy probability: {healthy_prob:.1%}</span></div>',
-                    unsafe_allow_html=True,
+
+                st.divider()
+
+            if results:
+                st.caption(
+                    f"Completed {len(results)} of {len(uploaded_files)} image analysis(es) "
+                    f"using {sel_model}."
                 )
 
-            fill_pct = int(pd_prob * 100)
-            st.markdown(
-                f"""<div class="prob-bar-wrap">
-                  <div class="prob-label">Parkinson's probability — {pd_prob:.1%}</div>
-                  <div class="prob-bar-bg">
-                    <div class="prob-bar-fill" style="width:{fill_pct}%"></div>
-                  </div>
-                </div>""",
-                unsafe_allow_html=True,
-            )
-            st.caption(
-                f"Model: {latest['model']} · Threshold: {latest['threshold']:.3f} "
-                f"· Analysed: {latest['time']}"
-            )
+        elif not uploaded_files:
+            st.markdown("""
+            <div style="text-align:center;padding:3rem 1rem;color:#475569;">
+              <div style="font-size:3rem;margin-bottom:1rem;">🧬</div>
+              <div style="font-size:1rem;font-weight:600;color:#64748b;">
+                Upload up to 3 drawings to begin
+              </div>
+              <div style="font-size:0.8rem;margin-top:0.5rem;color:#475569;">
+                Accepts PNG/JPG spiral or wave drawings
+              </div>
+            </div>
+            """, unsafe_allow_html=True)
 
-            # These are held-out test-set metrics, not values calculated from one upload.
-            latest_metrics = get_model_metrics(metrics_payload, latest["model"])
-            st.markdown(
-                '<p class="sec-title">📈 Model Performance Metrics</p>',
-                unsafe_allow_html=True,
-            )
+        elif not run_btn:
+            st.info("Click **Analyse Drawings** to process the selected images.")
+
+        # Model reference metrics
+        m = MODEL_METRICS.get(sel_model, {})
+
+        if m:
+            st.markdown('<p class="sec-title">📈 Model Performance Metrics</p>',
+                        unsafe_allow_html=True)
+
             st.markdown(f"""
             <div class="metric-row">
               <div class="metric-card mc-acc">
                 <div class="mc-label">Accuracy</div>
-                <div class="mc-value">{metric_value(latest_metrics, 'accuracy')}</div>
-                <div class="mc-sub">{latest['model']} · test set</div>
+                <div class="mc-value">{m['acc']:.1%}</div>
+                <div class="mc-sub">{sel_model} · test set</div>
               </div>
               <div class="metric-card mc-prec">
                 <div class="mc-label">Precision (PD)</div>
-                <div class="mc-value">{metric_value(latest_metrics, 'precision')}</div>
-                <div class="mc-sub">positive class = PD</div>
+                <div class="mc-value">{m['prec']:.3f}</div>
+                <div class="mc-sub">pos_label = PD class</div>
               </div>
               <div class="metric-card mc-rec">
                 <div class="mc-label">Recall (PD)</div>
-                <div class="mc-value">{metric_value(latest_metrics, 'recall')}</div>
+                <div class="mc-value">{m['rec']:.3f}</div>
                 <div class="mc-sub">sensitivity</div>
               </div>
               <div class="metric-card mc-f1">
                 <div class="mc-label">F1 Score</div>
-                <div class="mc-value">{metric_value(latest_metrics, 'f1')}</div>
+                <div class="mc-value">{m['f1']:.3f}</div>
                 <div class="mc-sub">harmonic mean</div>
               </div>
             </div>""", unsafe_allow_html=True)
-            st.caption(
-                "Benchmark metrics are measured on the labelled test set during model "
-                "evaluation. A single uploaded image provides a prediction and probability, "
-                "not enough information to calculate accuracy, precision, recall or F1."
-            )
 
-            history = st.session_state.history
-            total = len(history)
-            pd_count = sum(item["pred"] for item in history)
-            mean_pd_probability = sum(item["prob"] for item in history) / total
+        # Session scan summary
+        if "history" not in st.session_state:
+            st.session_state.history = []
+
+        hist = st.session_state.history
+        if hist:
+            total = len(hist)
+            pd_ct = sum(1 for item in hist if item["pred"] == 1)
+            avg_conf = sum(item["prob"] for item in hist) / total
+
             st.markdown(f"""
             <div style="margin-top:0.6rem;padding:10px 14px;
                         background:rgba(56,189,248,0.07);border-radius:10px;
                         border:1px solid rgba(56,189,248,0.15);
                         font-size:0.78rem;color:#94a3b8;">
               🔬 <b style="color:#38bdf8;">Session:</b>
-              {total} image(s) analysed &nbsp;·&nbsp;
-              PD predictions: <b style="color:#fb7185;">{pd_count}</b> &nbsp;·&nbsp;
-              Healthy predictions: <b style="color:#00f5d4;">{total - pd_count}</b> &nbsp;·&nbsp;
-              Average PD probability: <b style="color:#a78bfa;">{mean_pd_probability:.1%}</b>
+              {total} scan(s) &nbsp;·&nbsp;
+              PD detected: <b style="color:#fb7185;">{pd_ct}</b> &nbsp;·&nbsp;
+              Healthy: <b style="color:#00f5d4;">{total - pd_ct}</b> &nbsp;·&nbsp;
+              Avg PD confidence: <b style="color:#a78bfa;">{avg_conf:.1%}</b>
             </div>""", unsafe_allow_html=True)
 
-        else:
-            st.markdown("""
-            <div style="text-align:center;padding:3rem 1rem;color:#475569;">
-              <div style="font-size:3rem;margin-bottom:1rem;">🧬</div>
-              <div style="font-size:1rem;font-weight:600;color:#64748b;">
-                Upload drawings and click Analyse
-              </div>
-              <div style="font-size:0.8rem;margin-top:0.5rem;color:#475569;">
-                The latest prediction will remain visible during this session.
-              </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    # History remains available after later uploads; newest entry appears first.
-    st.markdown('<p class="sec-title">🗂️ Analysis History</p>', unsafe_allow_html=True)
-    if st.session_state.history:
-        history_rows = [
-            {
-                "Time": item["time"],
-                "Image": item["filename"],
-                "Model": item["model"],
-                "Prediction": item["label"],
-                "PD Probability": f"{item['prob']:.1%}",
-                "Threshold": f"{item['threshold']:.3f}",
-            }
-            for item in reversed(st.session_state.history)
-        ]
-        st.dataframe(history_rows, use_container_width=True, hide_index=True)
-        if st.button("🗑️ Clear Session History"):
+        if st.button("🔄 Reset Session"):
             st.session_state.history = []
             st.rerun()
-    else:
-        st.caption("No images analysed in this session yet.")
 
-# ═════════════════════════════════════════════════════════════
 # TAB 2 — COHORT BENCHMARK
-# ═════════════════════════════════════════════════════════════
-with tab2:
-    st.markdown('<p class="sec-title">🏆 Model Performance Benchmark</p>', unsafe_allow_html=True)
 
-    bench_rows = []
-    for model_name in MODEL_NAMES:
-        metrics = get_model_metrics(metrics_payload, model_name)
-        bench_rows.append({
-            "Model": model_name,
-            "Accuracy": metric_value(metrics, "accuracy"),
-            "Precision (PD)": metric_value(metrics, "precision"),
-            "Recall (PD)": metric_value(metrics, "recall"),
-            "F1 Score": metric_value(metrics, "f1"),
-            "AUC": metric_value(metrics, "auc"),
+with tab2:
+    st.markdown('<p class="sec-title">🏆 Model Performance Benchmark</p>',
+                unsafe_allow_html=True)
+
+    bench_data = []
+    for name in MODEL_NAMES:
+        metrics = MODEL_METRICS.get(name, {})
+        bench_data.append({
+            "Model": name,
+            "Accuracy": float(metrics.get("acc", 0)),
+            "Precision": float(metrics.get("prec", 0)),
+            "Recall": float(metrics.get("rec", 0)),
+            "F1": float(metrics.get("f1", 0)),
         })
 
-    st.dataframe(bench_rows, use_container_width=True, hide_index=True)
-    st.caption(
-        "All values above come from the exported Colab test-set evaluation. "
-        "They do not change when a new image is uploaded."
-    )
+    best_accuracy = max((d["Accuracy"] for d in bench_data), default=0)
 
-    st.markdown(
-        '<p class="sec-title" style="margin-top:1.5rem;">🔬 Architecture Details</p>',
-        unsafe_allow_html=True,
-    )
-    arch_col1, arch_col2, arch_col3 = st.columns(3)
-    for col, name, detail, color in zip(
-        [arch_col1, arch_col2, arch_col3],
-        ["Scratch CNN", "VGG16", "ResNet50"],
-        [
-            "4-block convolutional network\nGlobalAveragePooling2D\nDropout\nTrained from scratch",
-            "ImageNet pre-trained backbone\nFine-tuned for drawing classification\nCaffe-style preprocessing",
-            "ImageNet pre-trained backbone\nFine-tuned for drawing classification\nCaffe-style preprocessing",
-        ],
-        ["#00f5d4", "#38bdf8", "#a78bfa"],
-    ):
+    rows = ""
+    for d in bench_data:
+        best = "best-cell" if d["Accuracy"] == best_accuracy else ""
+        rows += f"""
+        <tr>
+          <td class="{best}" style="text-align:left;padding-left:14px;">{d['Model']}</td>
+          <td class="{best}">{d['Accuracy']:.3f}</td>
+          <td class="{best}">{d['Precision']:.3f}</td>
+          <td class="{best}">{d['Recall']:.3f}</td>
+          <td class="{best}">{d['F1']:.3f}</td>
+        </tr>"""
+
+    st.markdown(f"""
+    <table class="bench-table">
+      <thead>
+        <tr>
+          <th style="text-align:left;padding-left:14px;">Model</th>
+          <th>Accuracy</th>
+          <th>Precision (PD)</th>
+          <th>Recall (PD)</th>
+          <th>F1 Score</th>
+        </tr>
+      </thead>
+      <tbody>{rows}</tbody>
+    </table>
+    """, unsafe_allow_html=True)
+
+    st.markdown('<p class="sec-title" style="margin-top:1.5rem;">🔬 Architecture Details</p>',
+                unsafe_allow_html=True)
+
+    arch_columns = st.columns(4)
+
+    architectures = [
+        ("Scratch CNN", "4-block convolutional network\nGlobalAvgPool2D\nDropout\nTrained from scratch", "#00f5d4"),
+        ("VGG16", "ImageNet pre-trained\nFine-tuned backbone\nCaffe preprocessing", "#38bdf8"),
+        ("ResNet50", "ImageNet pre-trained\nResidual connections\nCaffe preprocessing", "#a78bfa"),
+        ("YOLO11n", "YOLO11 nano\nImage classification\nHealthy / Parkinson classes", "#fb7185"),
+    ]
+
+    for col, (name, detail, color) in zip(arch_columns, architectures):
         with col:
             st.markdown(f"""
             <div style="background:rgba(10,20,50,0.7);border:1px solid {color}44;
@@ -778,7 +794,6 @@ with tab2:
     </div>
     """, unsafe_allow_html=True)
 
-# ─────────────────────────────────────────────────────────────
 # FOOTER
 # ─────────────────────────────────────────────────────────────
 st.markdown("""
