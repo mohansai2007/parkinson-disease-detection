@@ -489,9 +489,11 @@ available_models = [name for name in MODEL_NAMES if name in models]
 demo_mode = not bool(available_models)
 
 if model_errors:
-    with st.expander("Model loading details"):
-        for name, error in model_errors.items():
-            st.warning(f"{name}: {error}")
+    st.subheader("Model loading diagnostics")
+    for name, error in model_errors.items():
+        st.error(f"{name} loading failed: {error}")
+else:
+    st.success("All four models loaded successfully.")
 
 if demo_mode:
     st.error("No trained models could be loaded. Check the model files and dependencies.")
